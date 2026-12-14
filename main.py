@@ -202,7 +202,7 @@ def next_agent_step(state: AgentStepRequest):
             "message": "GEMINI_API_KEY is not set in Render Environment Variables.",
         }
 
-    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     client = genai.Client(api_key=api_key)
 
     context_payload = {
