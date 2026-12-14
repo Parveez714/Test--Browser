@@ -1,10 +1,13 @@
+import json
 import os
 from typing import Any, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="Agent Browser Host")
 
@@ -29,7 +32,29 @@ class AgentStepRequest(BaseModel):
     prompt: str
     tabId: Optional[int] = None
     last_observation: Optional[dict[str, Any]] = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
     step_count: int = 0
+
+
+SYSTEM_PROMPT = """You are a browser automation agent controlling a user's Chrome browser through an MV3 extension.
+At each step, decide the single next action to fulfill the user's request, or return done=true with the final answer.
+
+Available actions:
+1. {"action": "open_tab", "url": "https://..."}  (use when tabId is null)
+2. {"action": "navigate", "url": "https://..."}  (navigate the active controlled tab)
+3. {"action": "click", "selector": "<valid CSS selector>"}
+4. {"action": "type", "selector": "<valid CSS selector>", "text": "<text to type>"}
+5. {"action": "get_dom"}  (read current page URL, title, and visible text)
+
+Rules:
+- Respond with ONLY a single JSON object.
+- If continuing, return:
+  {"done": false, "thought": "brief reason", "command": { ... }}
+- If you have enough information to answer the user's request (or cannot proceed), return:
+  {"done": true, "thought": "brief reason", "message": "clear final answer for the user"}
+- Do not repeat the exact same failed action twice in a row.
+- When searching websites like Amazon India, prefer direct search URLs (e.g. https://www.amazon.in/s?k=...) when helpful, then run get_dom to read results.
+"""
 
 
 AGENTS_HTML = """<!DOCTYPE html>
@@ -39,7 +64,7 @@ AGENTS_HTML = """<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Browser Agents</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; background: #0f172a; color: #e2e8f0; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 40px auto; padding: 0 16px; background: #0f172a; color: #e2e8f0; }
     h1 { font-size: 1.5rem; margin-bottom: 8px; }
     .status { font-size: 0.9rem; margin-bottom: 16px; padding: 8px 12px; border-radius: 6px; background: #1e293b; }
     .ok { color: #4ade80; }
@@ -47,6 +72,7 @@ AGENTS_HTML = """<!DOCTYPE html>
     textarea { width: 100%; min-height: 90px; padding: 12px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; font-size: 1rem; box-sizing: border-box; }
     button { margin-top: 10px; padding: 10px 18px; border: none; border-radius: 8px; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .answer { margin-top: 20px; padding: 16px; border-radius: 8px; background: #064e3b; border: 1px solid #10b981; white-space: pre-wrap; display: none; line-height: 1.5; }
     pre { margin-top: 20px; padding: 14px; border-radius: 8px; background: #020617; border: 1px solid #1e293b; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; }
   </style>
 </head>
@@ -54,10 +80,11 @@ AGENTS_HTML = """<!DOCTYPE html>
   <h1>Browser Automation Agent</h1>
   <div id="ext-status" class="status warn">Extension bridge: waiting for response (install/load MV3 extension with agents_bridge.js)...</div>
 
-  <textarea id="prompt" placeholder="Describe what the browser should do (e.g. Open https://example.com and read the page)..."></textarea>
+  <textarea id="prompt" placeholder="Describe what the browser should do (e.g. Check Amazon for laptops under ₹80,000)..."></textarea>
   <br />
   <button id="run-btn">Run Agent</button>
 
+  <div id="answer" class="answer"></div>
   <pre id="log">Ready.</pre>
 
   <script>
@@ -65,6 +92,7 @@ AGENTS_HTML = """<!DOCTYPE html>
     const statusEl = document.getElementById("ext-status");
     const runBtn = document.getElementById("run-btn");
     const promptEl = document.getElementById("prompt");
+    const answerEl = document.getElementById("answer");
 
     function appendLog(msg) {
       logEl.textContent += "\\n" + (typeof msg === "string" ? msg : JSON.stringify(msg, null, 2));
@@ -101,17 +129,20 @@ AGENTS_HTML = """<!DOCTYPE html>
       if (!prompt) return;
 
       runBtn.disabled = true;
+      answerEl.style.display = "none";
+      answerEl.textContent = "";
       logEl.textContent = "Starting agent for: " + prompt;
 
       let state = {
         prompt,
         tabId: null,
         last_observation: null,
+        history: [],
         step_count: 0,
       };
 
       try {
-        while (state.step_count < 20) {
+        while (state.step_count < 15) {
           const res = await fetch("/agents/step", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -123,7 +154,8 @@ AGENTS_HTML = """<!DOCTYPE html>
           appendLog({ server_step: step });
 
           if (step.done) {
-            appendLog("Done: " + (step.message || "Completed."));
+            answerEl.textContent = step.message || "Completed.";
+            answerEl.style.display = "block";
             break;
           }
 
@@ -134,6 +166,7 @@ AGENTS_HTML = """<!DOCTYPE html>
           appendLog({ extension_result: result });
 
           if (result?.tabId) state.tabId = result.tabId;
+          state.history.push({ command: step.command, result });
           state.last_observation = result;
           state.step_count += 1;
         }
@@ -162,28 +195,44 @@ def agents_ui():
 
 @app.post("/agents/step")
 def next_agent_step(state: AgentStepRequest):
-    """
-    Decide the next browser automation command based on the user's prompt
-    and the latest observation from the extension.
-    Replace this demo logic with your LLM/agent planner.
-    """
-    if state.step_count == 0 and state.tabId is None:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
         return {
-            "done": False,
-            "command": {"action": "open_tab", "url": "https://example.com"},
+            "done": True,
+            "message": "GEMINI_API_KEY is not set in Render Environment Variables.",
         }
 
-    if state.step_count == 1:
-        return {
-            "done": False,
-            "command": {"action": "get_dom"},
-        }
+    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    client = genai.Client(api_key=api_key)
 
-    return {
-        "done": True,
-        "message": "Agent finished.",
-        "observation": state.last_observation,
+    context_payload = {
+        "user_prompt": state.prompt,
+        "tabId": state.tabId,
+        "step_count": state.step_count,
+        "history": state.history[-6:],  # keep recent steps to stay within context limits
+        "last_observation": state.last_observation,
     }
+
+    try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=json.dumps(context_payload, ensure_ascii=False),
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                temperature=0.2,
+            ),
+        )
+        raw_text = (response.text or "").strip()
+        if raw_text.startswith("```"):
+            raw_text = raw_text.strip("`").removeprefix("json").strip()
+        parsed = json.loads(raw_text)
+        return parsed
+    except Exception as exc:
+        return {
+            "done": True,
+            "message": f"Agent error: {exc}",
+        }
 
 
 @app.websocket("/ws/{client_id}")
