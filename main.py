@@ -46,21 +46,24 @@ class AgentStepRequest(BaseModel):
 
 
 SYSTEM_PROMPT = """You are a browser automation agent controlling a user's Chrome browser through an MV3 extension.
-At each step, decide the single next action to fulfill the user's request, or return done=true with the final answer.
+At each step, decide the single next action to fulfill ALL parts of the user's request, or return done=true only when every part is complete.
 
 Available actions:
 1. {"action": "open_tab", "url": "https://..."}  (use when tabId is null)
 2. {"action": "navigate", "url": "https://..."}  (navigate the active controlled tab)
-3. {"action": "click", "selector": "<valid CSS selector>"}
-4. {"action": "type", "selector": "<valid CSS selector>", "text": "<text to type>"}
-5. {"action": "get_dom"}  (read current page URL, title, and visible text)
+3. {"action": "get_dom"}  (read current page URL, title, visible text, and interactive elements with CSS selectors)
+4. {"action": "click", "selector": "<CSS selector from get_dom>", "text": "<optional visible label fallback>"}
+5. {"action": "type", "selector": "<CSS selector from get_dom>", "text": "<text to type>", "submit": true}  (set submit=true to press Enter after typing, or omit/false and click Send)
+6. {"action": "wait", "ms": 4000}  (wait 500-15000ms for page render or AI/chat response, and return updated page text)
 
 Rules:
 - Respond with ONLY a single JSON object.
 - If continuing, return:
   {"done": false, "thought": "brief reason", "command": { ... }}
-- If you have enough information to answer the user's request (or cannot proceed), return:
-  {"done": true, "thought": "brief reason", "message": "clear final answer for the user"}
+- CRITICAL: Do NOT return done=true after only navigating or completing part of the task. You MUST complete every sub-step requested by the user (e.g., open app, send first message, wait for response, send follow-up message, wait for final response) before returning done=true.
+- Only return {"done": true, "thought": "brief reason", "message": "clear final answer"} when the entire user request is finished or you are genuinely blocked (e.g., login wall or repeated failure).
+- After open_tab, navigate, or clicking a link/tab/menu, call get_dom to inspect the page's interactive elements and use the exact CSS selectors returned in elements[].selector.
+- After submitting a message in a chat/agent UI, call wait (4000-8000ms) and verify the assistant's response appeared in the page text before sending the next message or finishing. If it is still generating/loading, wait again.
 - Do not repeat the exact same failed action twice in a row.
 - When searching websites like Amazon India, prefer direct search URLs (e.g. https://www.amazon.in/s?k=...) when helpful, then run get_dom to read results.
 """
@@ -151,7 +154,7 @@ AGENTS_HTML = """<!DOCTYPE html>
       };
 
       try {
-        while (state.step_count < 15) {
+        while (state.step_count < 30) {
           const res = await fetch("/agents/step", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -218,7 +221,7 @@ def next_agent_step(state: AgentStepRequest):
         "user_prompt": state.prompt,
         "tabId": state.tabId,
         "step_count": state.step_count,
-        "history": state.history[-6:],  # keep recent steps to stay within context limits
+        "history": state.history[-10:],  # keep recent steps to stay within context limits
         "last_observation": state.last_observation,
     }
 
