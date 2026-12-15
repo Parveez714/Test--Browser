@@ -1,13 +1,18 @@
 import json
+import mimetypes
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+mimetypes.add_type("application/x-chrome-extension", ".crx")
 
 app = FastAPI(title="Agent Browser Host")
 
@@ -23,6 +28,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+static_dir = Path(__file__).parent / "static"
+if static_dir.exists():
+    app.mount("/ext", StaticFiles(directory=str(static_dir)), name="ext")
 
 # Optional: active WebSocket connections keyed by client_id for direct wss:// control
 connected_extensions: dict[str, WebSocket] = {}
