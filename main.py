@@ -1,8 +1,11 @@
 import json
+import logging
 import mimetypes
 import os
+import random
+import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,6 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("host_agent")
 
 mimetypes.add_type("application/x-chrome-extension", ".crx")
 
@@ -46,25 +51,32 @@ class AgentStepRequest(BaseModel):
 
 
 SYSTEM_PROMPT = """You are a browser automation agent controlling a user's Chrome browser through an MV3 extension.
-At each step, decide the single next action to fulfill ALL parts of the user's request, or return done=true only when every part is complete.
+Follow the Observe -> Plan -> Execute -> Verify -> Recover workflow.
 
 Available actions:
 1. {"action": "open_tab", "url": "https://..."}  (use when tabId is null)
-2. {"action": "navigate", "url": "https://..."}  (navigate the active controlled tab)
-3. {"action": "get_dom"}  (read current page URL, title, visible text, and interactive elements with CSS selectors)
-4. {"action": "click", "selector": "<CSS selector from get_dom>", "text": "<optional visible label fallback>"}
-5. {"action": "type", "selector": "<CSS selector from get_dom>", "text": "<text to type>", "submit": true}  (set submit=true to press Enter after typing, or omit/false and click Send)
-6. {"action": "wait", "ms": 4000}  (wait 500-15000ms for page render or AI/chat response, and return updated page text)
+2. {"action": "navigate", "url": "https://..."}  (navigate the active controlled tab; ONLY use exact URLs from the user or hrefs observed in get_dom)
+3. {"action": "get_dom"}  (read current page URL, title, visible text, and interactive elements with CSS selectors, hrefs, and checked/disabled state)
+4. {"action": "click", "selector": "<CSS selector from get_dom>", "text": "<optional visible label fallback>", "expectedChecked": true|false, "verifyPagination": true|false}
+5. {"action": "type", "selector": "<CSS selector from get_dom>", "text": "<text to type>", "submit": true|false}
+6. {"action": "select", "selector": "<CSS selector from get_dom>", "value": "<option value or label>"}
+7. {"action": "wait", "ms": 4000}  (wait 500-15000ms for page render or AI/chat response, and return updated page text)
 
-Rules:
-- Respond with ONLY a single JSON object.
-- If continuing, return:
-  {"done": false, "thought": "brief reason", "command": { ... }}
-- CRITICAL: Do NOT return done=true after only navigating or completing part of the task. You MUST complete every sub-step requested by the user (e.g., open app, send first message, wait for response, send follow-up message, wait for final response) before returning done=true.
-- Only return {"done": true, "thought": "brief reason", "message": "clear final answer"} when the entire user request is finished or you are genuinely blocked (e.g., login wall or repeated failure).
-- After open_tab, navigate, or clicking a link/tab/menu, call get_dom to inspect the page's interactive elements and use the exact CSS selectors returned in elements[].selector.
-- After submitting a message in a chat/agent UI, call wait (4000-8000ms) and verify the assistant's response appeared in the page text before sending the next message or finishing. If it is still generating/loading, wait again.
-- Do not repeat the exact same failed action twice in a row.
+Response format (respond with ONLY a single JSON object):
+- To execute one or more sequential actions on the current page:
+  {"done": false, "thought": "brief reason", "plan": [ { ...action1... }, { ...action2... } ]}
+- To finish:
+  {"done": true, "thought": "brief reason", "message": "clear final answer"}
+
+Workflow & Efficiency Rules:
+- BATCH SAFE ACTIONS: When you can see all target elements in get_dom (e.g., filling multiple inputs, selecting dropdowns, clicking checkboxes, and clicking Submit/Next), put them together in "plan" (up to 6 actions) so the extension executes and verifies them sequentially without extra Gemini calls.
+- Stop a plan at any action that navigates to a new page; the extension will automatically re-observe the new page before calling you again.
+- NEVER GUESS URLS: Never invent or guess paths like /data-grid or /dashboard. Always inspect the actual `href` attribute from `get_dom` elements[] or click the link/button directly. If navigation returns a 404, do NOT guess another URL—inspect actual `href` links in `get_dom` or go back.
+- VERIFICATION: For checkboxes, set `expectedChecked` so the extension verifies the checked state. For pagination buttons/links, set `verifyPagination: true` so the extension verifies the page changed.
+- CONDITIONAL ROW SELECTION: When asked to select only rows matching a condition (e.g., a specific department like Engineering), inspect each checkbox's `rowText` (and `label`) carefully. ONLY click checkboxes whose `rowText` explicitly matches the condition. NEVER click a header "Select All" checkbox (`isHeaderCheckbox: true` or in `<thead>`) when filtering by row values. Avoid clicking checkboxes that are already `checked: true`.
+- RECOVERY: If an action fails (click failed, element missing, 404, verification failed), the extension will re-observe the DOM and call you with the error and updated elements so you can pick a new locator or recover. Do not repeat the exact same failed action twice in a row.
+- CRITICAL: Do NOT return done=true after only navigating or completing part of the task. Complete every sub-step requested by the user before returning done=true.
+- After submitting a message in a chat/agent UI, include `wait` (4000-8000ms) and verify the assistant's response appeared in the page text before sending the next message or finishing.
 - When searching websites like Amazon India, prefer direct search URLs (e.g. https://www.amazon.in/s?k=...) when helpful, then run get_dom to read results.
 """
 
@@ -105,6 +117,14 @@ AGENTS_HTML = """<!DOCTYPE html>
     const runBtn = document.getElementById("run-btn");
     const promptEl = document.getElementById("prompt");
     const answerEl = document.getElementById("answer");
+
+    async function _hashB64(b64) {
+      const bin = atob(b64);
+      const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      const digest = await crypto.subtle.digest("SHA-1", buf);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2,"0")).join("");
+    }
 
     function appendLog(msg) {
       logEl.textContent += "\\n" + (typeof msg === "string" ? msg : JSON.stringify(msg, null, 2));
@@ -151,10 +171,11 @@ AGENTS_HTML = """<!DOCTYPE html>
         last_observation: null,
         history: [],
         step_count: 0,
+        _lastScreenshotHash: null,
       };
 
       try {
-        while (state.step_count < 30) {
+        while (state.step_count < 60) {
           const res = await fetch("/agents/step", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -171,15 +192,80 @@ AGENTS_HTML = """<!DOCTYPE html>
             break;
           }
 
-          const result = await runExtensionCommand({
-            ...step.command,
-            tabId: state.tabId,
-          });
-          appendLog({ extension_result: result });
+          const actions = Array.isArray(step.plan) && step.plan.length > 0
+            ? step.plan
+            : (step.command ? [step.command] : []);
 
-          if (result?.tabId) state.tabId = result.tabId;
-          state.history.push({ command: step.command, result });
-          state.last_observation = result;
+          if (actions.length === 0) {
+            throw new Error("Agent returned neither a plan nor a command.");
+          }
+
+          let lastExecutedAction = null;
+          let planFailed = false;
+
+          for (let i = 0; i < actions.length; i++) {
+            const cmd = actions[i];
+            const urlBefore = state.last_observation?.url || null;
+            const result = await runExtensionCommand({
+              ...cmd,
+              tabId: state.tabId,
+            });
+            appendLog({ action: cmd.action, extension_result: result });
+            lastExecutedAction = cmd.action;
+
+            if (result?.tabId) state.tabId = result.tabId;
+            state.history.push({ command: cmd, result });
+            state.last_observation = result;
+
+            if (!result || result.ok === false) {
+              planFailed = true;
+              // Re-observe current DOM so Gemini can recover with fresh locators
+              if (state.tabId && cmd.action !== "get_dom") {
+                try {
+                  const freshDom = await runExtensionCommand({ action: "get_dom", tabId: state.tabId });
+                  state.last_observation = { ...freshDom, previous_error: result?.error || "Action failed", failed_command: cmd };
+                } catch {}
+              }
+              break;
+            }
+
+            // If page navigated unexpectedly while more actions remain, re-observe and hand back to Gemini
+            const urlAfter = result?.url || null;
+            const nextCmd = actions[i + 1];
+            if (nextCmd && urlBefore && urlAfter && urlAfter !== urlBefore && nextCmd.action !== "wait" && nextCmd.action !== "get_dom") {
+              if (state.tabId) {
+                try {
+                  state.last_observation = await runExtensionCommand({ action: "get_dom", tabId: state.tabId });
+                } catch {}
+              }
+              break;
+            }
+          }
+
+          // After a successful plan, screenshot-gate before get_dom to skip redundant DOM calls
+          if (!planFailed && state.tabId && lastExecutedAction !== "get_dom" && lastExecutedAction !== "wait") {
+            try {
+              const shot = await runExtensionCommand({ action: "screenshot", tabId: state.tabId });
+              const rawB64 = shot?.dataUrl ? (shot.dataUrl.includes(",") ? shot.dataUrl.split(",")[1] : shot.dataUrl) : null;
+              const newHash = rawB64 ? await _hashB64(rawB64) : null;
+              if (newHash && newHash === state._lastScreenshotHash) {
+                appendLog({ auto_observe: "skipped (page unchanged)" });
+              } else {
+                state._lastScreenshotHash = newHash;
+                const obs = await runExtensionCommand({ action: "get_dom", tabId: state.tabId });
+                state.last_observation = obs;
+                appendLog({
+                  auto_observe: {
+                    url: obs?.url,
+                    title: obs?.title,
+                    pagination: obs?.pagination ?? null,
+                    checkedCount: obs?.checkedCount ?? null,
+                  }
+                });
+              }
+            } catch {}
+          }
+
           state.step_count += 1;
         }
       } catch (err) {
@@ -205,6 +291,79 @@ def agents_ui():
     return AGENTS_HTML
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (429, 500, 502, 503, 504):
+        return True
+    msg = str(exc).lower()
+    transient_markers = (
+        "503",
+        "unavailable",
+        "service unavailable",
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "500",
+        "502",
+        "504",
+        "timed out",
+        "timeout",
+        "connection",
+        "overloaded",
+    )
+    return any(marker in msg for marker in transient_markers)
+
+
+def generate_step_with_retry(
+    client: Any,
+    model_name: str,
+    contents: str,
+    config: Any,
+    *,
+    max_retries: int = 4,
+    base_delay: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max_retries or not _is_transient_gemini_error(exc):
+                raise
+            delay = base_delay * (2 ** attempt)
+            if sleep_fn is time.sleep:
+                delay += random.uniform(0, 0.3 * base_delay)
+            logger.warning(
+                "Gemini transient error (attempt %d/%d): %s. Retrying in %.2fs...",
+                attempt + 1,
+                max_retries + 1,
+                exc,
+                delay,
+            )
+            sleep_fn(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _parse_json_object(raw_text: str) -> dict[str, Any]:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = text.strip("`").removeprefix("json").strip()
+    start = text.find("{")
+    if start == -1:
+        raise ValueError(f"No JSON object found in model output: {text[:120]}")
+    parsed, _ = json.JSONDecoder().raw_decode(text, start)
+    if not isinstance(parsed, dict):
+        raise ValueError("Model output JSON root must be an object.")
+    return parsed
+
+
 @app.post("/agents/step")
 def next_agent_step(state: AgentStepRequest):
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -226,8 +385,9 @@ def next_agent_step(state: AgentStepRequest):
     }
 
     try:
-        response = client.models.generate_content(
-            model=model_name,
+        response = generate_step_with_retry(
+            client=client,
+            model_name=model_name,
             contents=json.dumps(context_payload, ensure_ascii=False),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
@@ -235,10 +395,7 @@ def next_agent_step(state: AgentStepRequest):
                 temperature=0.2,
             ),
         )
-        raw_text = (response.text or "").strip()
-        if raw_text.startswith("```"):
-            raw_text = raw_text.strip("`").removeprefix("json").strip()
-        parsed = json.loads(raw_text)
+        parsed = _parse_json_object(response.text or "")
         return parsed
     except Exception as exc:
         return {
